@@ -1,0 +1,57 @@
+#!/bin/bash
+# RPi가 부팅할 때마다 실행된다. wifi.txt를 적용하고, 처음이면 시험 프로그램을 설치한다.
+# LCD 콘솔에는 한글이 나오지 않으므로 메시지는 영어로 쓴다.
+set -u
+OWNER=@USER@
+BOOT=${BOOT:-/boot/firmware}
+STATE=${STATE:-/var/lib/usb-tests}
+mkdir -p "$STATE"
+say() { echo "[usb-tests] $*"; }
+
+apply_wifi() {
+  [[ -f $BOOT/wifi.txt ]] || return 0
+  cmp -s "$BOOT/wifi.txt" "$STATE/wifi.applied" && return 0
+  raspi-config nonint do_wifi_country KR || true
+  rfkill unblock wifi || true
+  nmcli radio wifi on || true
+  local key value ssid="" n=0 failed=0
+  while nmcli -g NAME connection show | grep -qx "usb-tests-wifi-$((n + 1))"; do
+    n=$((n + 1)); nmcli connection delete "usb-tests-wifi-$n"
+  done
+  n=0
+  while IFS='=' read -r key value || [[ -n $key ]]; do
+    case $key in
+      SSID) ssid=$value ;;
+      PASSWORD)
+        [[ -n $ssid && -n $value ]] || continue
+        n=$((n + 1))
+        say "adding Wi-Fi: $ssid"
+        nmcli connection add type wifi ifname wlan0 con-name "usb-tests-wifi-$n" ssid "$ssid" \
+          wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$value" >/dev/null || failed=1
+        ssid="" ;;
+    esac
+  done < <(sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$BOOT/wifi.txt")
+  ((failed)) || install -m 600 "$BOOT/wifi.txt" "$STATE/wifi.applied"
+}
+
+apply_wifi
+[[ ! -e $STATE/installed ]] || exit 0
+
+say "installing the USB tester. This needs internet and takes several minutes."
+runuser -u "$OWNER" -- tar -xzf "$BOOT/usb-tests.tar.gz" -C "/home/$OWNER"
+until getent ahosts deb.debian.org >/dev/null; do
+  say "no internet. Plug in a LAN cable, or power off and fill in wifi.txt on the SD card."
+  sleep 15
+done
+# RPi에는 시계 배터리가 없다. 시각이 틀리면 apt가 실패한다.
+for _ in {1..30}; do
+  [[ $(timedatectl show -p NTPSynchronized --value) != yes ]] || break
+  sleep 2
+done
+until runuser -l "$OWNER" -c 'cd usb_tests/rpi && ./setup.sh --kiosk'; do
+  say "setup failed. Retrying in 30 seconds."
+  sleep 30
+done
+touch "$STATE/installed"
+say "done. Rebooting."
+systemctl reboot
